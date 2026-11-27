@@ -1,5 +1,6 @@
 import Cocoa
 import IOKit.pwr_mgt
+import LocalAuthentication
 
 /// The three states, cycled by a left click on the menu bar icon.
 enum Mode: Int, CaseIterable {
@@ -91,28 +92,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - State machine
 
     private func apply(_ requested: Mode) {
-        var new = requested
-
-        // Red: disable system sleep entirely (survives lid close). Needs root via pmset.
-        if new == .lidClosed && !sleepDisabled {
-            if setSystemSleepDisabled(true) {
-                sleepDisabled = true
-            } else {
-                new = .awake   // user cancelled the password prompt: fall back to yellow
+        // Entering red: confirm with Touch ID (or the login password) once the sudoers rule is in
+        // place. Without the rule, the admin prompt is the confirmation, so skip Touch ID.
+        if requested == .lidClosed && !sleepDisabled {
+            let enterRed = { [weak self] in
+                guard let self else { return }
+                if self.setSystemSleepDisabled(true) {
+                    self.sleepDisabled = true
+                    self.commit(.lidClosed)
+                } else {
+                    self.commit(.awake)   // prompt cancelled: fall back to yellow
+                }
             }
-        } else if new != .lidClosed && sleepDisabled {
+            if hasSudoRule {
+                authenticate { [weak self] ok in ok ? enterRed() : self?.commit(.awake) }
+            } else {
+                enterRed()
+            }
+            return
+        }
+
+        var new = requested
+        // Leaving red: re-enabling sleep is harmless, so no confirmation.
+        if new != .lidClosed && sleepDisabled {
             if setSystemSleepDisabled(false) {
                 sleepDisabled = false
             } else {
                 new = .lidClosed  // couldn't re-enable sleep, stay honest about it
             }
         }
+        commit(new)
+    }
 
+    private func commit(_ new: Mode) {
         // Yellow and red: hold a power assertion against idle sleep.
         if new == .off { releaseAssertion() } else { acquireAssertion() }
-
         mode = new
         render()
+    }
+
+    /// Touch ID, Apple Watch or the login password, whichever the Mac offers.
+    private func authenticate(_ completion: @escaping (Bool) -> Void) {
+        let context = LAContext()
+        var error: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
+            completion(true)   // no local authentication available: don't lock the user out of red
+            return
+        }
+        context.evaluatePolicy(.deviceOwnerAuthentication,
+                               localizedReason: "turn on Insomniac mode (no sleep, even with the lid closed)") { ok, _ in
+            DispatchQueue.main.async { completion(ok) }
+        }
     }
 
     private func acquireAssertion() {
@@ -132,14 +162,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - pmset (needs root)
 
-    /// Tries passwordless sudo first (only works if a NOPASSWD sudoers rule exists), then
-    /// falls back to the standard macOS administrator password prompt.
+    private static let sudoRulePath = "/etc/sudoers.d/nosleep"
+
+    /// Whether the sudoers rule installed by NoSleep exists. It only allows `pmset -a disablesleep 0|1`.
+    private var hasSudoRule: Bool { FileManager.default.fileExists(atPath: Self.sudoRulePath) }
+
+    /// Runs pmset through the NoSleep sudoers rule (no prompt). If the rule is missing or broken,
+    /// shows the macOS administrator prompt once: it runs pmset and installs the rule.
     private func setSystemSleepDisabled(_ disabled: Bool) -> Bool {
         let value = disabled ? "1" : "0"
         if run("/usr/bin/sudo", ["-n", "/usr/bin/pmset", "-a", "disablesleep", value]).status == 0 {
             return true
         }
-        let source = "do shell script \"/usr/bin/pmset -a disablesleep \(value)\" with administrator privileges"
+        return runAsAdminInstallingRule("/usr/bin/pmset -a disablesleep \(value)")
+    }
+
+    private func runAsAdminInstallingRule(_ command: String) -> Bool {
+        let rule = "\(NSUserName()) ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1\n"
+        let tmp = NSTemporaryDirectory() + "nosleep-sudoers-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: tmp) }
+        var script = command
+        if (try? rule.write(toFile: tmp, atomically: true, encoding: .utf8)) != nil {
+            // Install only if visudo validates it; a failed install must not fail the pmset call.
+            script += " && { /usr/sbin/visudo -cf '\(tmp)' >/dev/null && /usr/bin/install -m 0440 -o root -g wheel '\(tmp)' \(Self.sudoRulePath) || true; }"
+        }
+        let source = "do shell script \"\(script)\" with administrator privileges"
         var error: NSDictionary?
         NSAppleScript(source: source)?.executeAndReturnError(&error)
         return error == nil
