@@ -62,15 +62,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // the lid closes: apps keep running, Claude in Chrome and per-window screenshots still work,
     // only full-screen captures and remote desktop show the lock screen.
     private var lidWasClosed = false
+    private var notifyPort: IONotificationPortRef?
+    private var lidNotifier: io_object_t = 0
+    private var noNapActivity: NSObjectProtocol?
 
+    /// Kernel notification on clamshell changes (no polling: a background menu bar app gets
+    /// App Napped and its timers are delayed far beyond a lid close).
     private func startLidWatch() {
+        noNapActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep], reason: "Lock the session when the lid closes")
         lidWasClosed = isLidClosed()
-        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            let closed = self.isLidClosed()
-            if closed && !self.lidWasClosed && self.mode == .lidClosed { lockScreen() }
-            self.lidWasClosed = closed
+        let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard root != 0, let port = IONotificationPortCreate(kIOMainPortDefault) else { return }
+        notifyPort = port
+        IONotificationPortSetDispatchQueue(port, .main)
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        IOServiceAddInterestNotification(port, root, kIOGeneralInterest, { refcon, _, messageType, _ in
+            guard let refcon, messageType == 0xE003_4100 /* kIOPMMessageClamshellStateChange */ else { return }
+            Unmanaged<AppDelegate>.fromOpaque(refcon).takeUnretainedValue().lidChanged()
+        }, refcon, &lidNotifier)
+        IOObjectRelease(root)
+    }
+
+    private func lidChanged() {
+        let closed = isLidClosed()
+        NSLog("NoSleep: lid %@ (mode %d)", closed ? "closed" : "open", mode.rawValue)
+        if closed && !lidWasClosed && mode == .lidClosed {
+            NSLog("NoSleep: locking session")
+            lockScreen()
         }
+        lidWasClosed = closed
     }
 
     private func isLidClosed() -> Bool {
@@ -285,8 +306,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 private func lockScreen() {
     typealias LockFn = @convention(c) () -> Int32
     guard let handle = dlopen("/System/Library/PrivateFrameworks/login.framework/login", RTLD_NOW),
-          let sym = dlsym(handle, "SACLockScreenImmediate") else { return }
-    _ = unsafeBitCast(sym, to: LockFn.self)()
+          let sym = dlsym(handle, "SACLockScreenImmediate") else { NSLog("NoSleep: lock API missing"); return }
+    NSLog("NoSleep: lock rc %d", unsafeBitCast(sym, to: LockFn.self)())
 }
 
 let app = NSApplication.shared
