@@ -53,6 +53,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             acquireDisplayAssertion()
         }
         render()
+        startLidWatch()
+    }
+
+    // MARK: - Lock on lid close (red only)
+
+    // In red the display stays awake, so the idle lock never fires. Lock the session ourselves when
+    // the lid closes: apps keep running, Claude in Chrome and per-window screenshots still work,
+    // only full-screen captures and remote desktop show the lock screen.
+    private var lidWasClosed = false
+
+    private func startLidWatch() {
+        lidWasClosed = isLidClosed()
+        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            let closed = self.isLidClosed()
+            if closed && !self.lidWasClosed && self.mode == .lidClosed { lockScreen() }
+            self.lidWasClosed = closed
+        }
+    }
+
+    private func isLidClosed() -> Bool {
+        let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        defer { IOObjectRelease(root) }
+        let value = IORegistryEntryCreateCFProperty(root, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)
+        return (value?.takeRetainedValue() as? Bool) ?? false
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -254,6 +279,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         button.toolTip = mode.title
     }
+}
+
+/// Locks the session like Ctrl-Cmd-Q, through the private login framework.
+private func lockScreen() {
+    typealias LockFn = @convention(c) () -> Int32
+    guard let handle = dlopen("/System/Library/PrivateFrameworks/login.framework/login", RTLD_NOW),
+          let sym = dlsym(handle, "SACLockScreenImmediate") else { return }
+    _ = unsafeBitCast(sym, to: LockFn.self)()
 }
 
 let app = NSApplication.shared
