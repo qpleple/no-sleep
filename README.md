@@ -35,7 +35,7 @@ Add it to System Settings › General › Login Items to start it at login.
 - **Yellow** holds an IOKit power assertion (`PreventUserIdleSystemSleep`). The display may still dim.
 - **Red** runs `pmset -a disablesleep 1`, the only supported way to keep a MacBook awake with the lid closed. It needs root. The first time, macOS shows its administrator password prompt, which also installs `/etc/sudoers.d/nosleep`, a sudoers rule that lets your user run only `pmset -a disablesleep 0` and `pmset -a disablesleep 1` without a password. After that, entering red asks for Touch ID (or your login password if Touch ID isn't available), and leaving red or quitting asks for nothing. Sleep is re-enabled when you switch state or quit. To go back to the password prompt every time: `sudo rm /etc/sudoers.d/nosleep`.
 
-In both states only *system* sleep is blocked: the display still turns off and the lock screen still appears, automatically or manually. Locking never stops your apps, so everything keeps running behind the lock screen.
+In yellow only *system* sleep is blocked: the display still turns off. Red also holds a `PreventUserIdleDisplaySleep` assertion: with the lid closed, the screen is not cut by the lid but by the display idle timer, and once it is off nothing can wake it remotely, so screenshots and remote desktop (Chrome Remote Desktop) only get a black image. In both states the lock screen still appears, automatically or manually. Locking never stops your apps, so everything keeps running behind the lock screen.
 
 If the app is killed while red, it detects `SleepDisabled 1` on next launch and starts in red so you can turn it off. Manual reset: `sudo pmset -a disablesleep 0`.
 

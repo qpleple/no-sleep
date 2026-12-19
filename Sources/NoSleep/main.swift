@@ -32,6 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var mode: Mode = .off
     private var assertionID: IOPMAssertionID = 0
+    private var displayAssertionID: IOPMAssertionID = 0
     private var sleepDisabled = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -49,6 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             sleepDisabled = true
             mode = .lidClosed
             acquireAssertion()
+            acquireDisplayAssertion()
         }
         render()
     }
@@ -127,6 +129,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func commit(_ new: Mode) {
         // Yellow and red: hold a power assertion against idle sleep.
         if new == .off { releaseAssertion() } else { acquireAssertion() }
+        // Red: also keep the display awake. With the lid closed the screen is not cut by the lid
+        // but by the display idle timer; once it is off, nothing can wake it remotely, so screen
+        // capture and remote desktop only see black.
+        if new == .lidClosed { acquireDisplayAssertion() } else { releaseDisplayAssertion() }
         mode = new
         render()
     }
@@ -152,6 +158,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             IOPMAssertionLevel(kIOPMAssertionLevelOn),
             "NoSleep menu bar app" as CFString,
             &assertionID)
+    }
+
+    private func acquireDisplayAssertion() {
+        guard displayAssertionID == 0 else { return }
+        IOPMAssertionCreateWithName(
+            kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+            IOPMAssertionLevel(kIOPMAssertionLevelOn),
+            "NoSleep menu bar app (display)" as CFString,
+            &displayAssertionID)
+    }
+
+    private func releaseDisplayAssertion() {
+        guard displayAssertionID != 0 else { return }
+        IOPMAssertionRelease(displayAssertionID)
+        displayAssertionID = 0
     }
 
     private func releaseAssertion() {
